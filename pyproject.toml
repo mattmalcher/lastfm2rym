@@ -1,0 +1,12 @@
+[project]
+name = "lastfm2rym"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "flask>=3.0",
+    "requests>=2.31",
+    "pydantic-settings>=2.0",
+]
+
+[project.scripts]
+lastfm2rym = "app:main"

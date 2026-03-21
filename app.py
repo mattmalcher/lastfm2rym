@@ -4,7 +4,6 @@ A local Flask web server that fetches your Last.fm loved tracks,
 groups them by album, and presents a rating queue with RYM search links.
 """
 
-import argparse
 import json
 import os
 import sys
@@ -15,6 +14,7 @@ from threading import Timer
 
 import requests
 from flask import Flask, jsonify, render_template, request
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 app = Flask(__name__)
 
@@ -24,12 +24,20 @@ app = Flask(__name__)
 
 LASTFM_API_BASE = "https://ws.audioscrobbler.com/2.0/"
 STATE_FILE = "rated_state.json"
+CACHE_FILE = "tracks_cache.json"
+CACHE_TTL = 86400  # 1 day in seconds
 
-# Runtime config set from CLI args
-config = {
-    "username": None,
-    "api_key": None,
-}
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
+
+    lastfm_username: str
+    lastfm_api_key: str
+    port: int = 5003
+    no_browser: bool = False
+
+
+settings = Settings()
 
 # In-memory album data (populated on first request)
 _album_data = None
@@ -93,9 +101,55 @@ def fetch_loved_tracks(username: str, api_key: str) -> list[dict]:
     return tracks
 
 
+def enrich_tracks_with_albums(tracks: list[dict]) -> list[dict]:
+    """
+    Fetch album info for tracks missing it via track.getInfo.
+    Results are stored as _album_name on each track dict (persisted in cache).
+    """
+    to_enrich = [t for t in tracks if "_album_name" not in t]
+    if not to_enrich:
+        return tracks
+
+    total = len(to_enrich)
+    print(f"Fetching album info for {total} tracks via track.getInfo (one-time, cached)...")
+
+    for i, track in enumerate(to_enrich):
+        artist = track["artist"]["name"] if isinstance(track["artist"], dict) else track["artist"]
+        name = track["name"]
+        mbid = track.get("mbid", "")
+
+        params = {
+            "method": "track.getInfo",
+            "api_key": settings.lastfm_api_key,
+            "format": "json",
+        }
+        if mbid:
+            params["mbid"] = mbid
+        else:
+            params["artist"] = artist
+            params["track"] = name
+
+        try:
+            resp = requests.get(LASTFM_API_BASE, params=params, timeout=10)
+            resp.raise_for_status()
+            data = resp.json()
+            album = data.get("track", {}).get("album", {})
+            track["_album_name"] = album.get("title", "") if album else ""
+        except Exception:
+            track["_album_name"] = ""
+
+        if (i + 1) % 50 == 0:
+            print(f"  {i + 1}/{total} done...")
+
+        time.sleep(0.2)
+
+    print(f"  Album enrichment complete.")
+    return tracks
+
+
 def group_by_album(tracks: list[dict]) -> tuple[list[dict], list[dict]]:
     """
-    Group tracks by (artist, album).
+    Group tracks by (artist, album) using pre-enriched _album_name field.
     Returns (albums_sorted, unmatched_tracks).
     albums_sorted is sorted descending by loved track count.
     """
@@ -110,13 +164,7 @@ def group_by_album(tracks: list[dict]) -> tuple[list[dict], list[dict]]:
             artist_name = track["artist"].strip()
 
         track_name = track.get("name", "").strip()
-
-        # Last.fm loved tracks sometimes include album info
-        album_name = ""
-        if isinstance(track.get("album"), dict):
-            album_name = track["album"].get("#text", "").strip()
-        elif isinstance(track.get("album"), str):
-            album_name = track["album"].strip()
+        album_name = track.get("_album_name", "").strip()
 
         if not album_name:
             unmatched.append({"artist": artist_name, "track": track_name})
@@ -160,25 +208,45 @@ def save_state(state: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Album data (lazy-loaded, cached in memory)
+# Album data (lazy-loaded, disk-cached for 1 day)
 # ---------------------------------------------------------------------------
+
+def _load_cache() -> list[dict] | None:
+    if not os.path.exists(CACHE_FILE):
+        return None
+    age = time.time() - os.path.getmtime(CACHE_FILE)
+    if age > CACHE_TTL:
+        print(f"Cache expired ({age / 3600:.1f}h old), re-fetching.")
+        return None
+    with open(CACHE_FILE) as f:
+        tracks = json.load(f)
+    print(f"Loaded {len(tracks)} tracks from cache ({age / 3600:.1f}h old).")
+    return tracks
+
+
+def _save_cache(tracks: list[dict]) -> None:
+    with open(CACHE_FILE, "w") as f:
+        json.dump(tracks, f)
+
 
 def get_album_data() -> dict:
     global _album_data
     if _album_data is not None:
         return _album_data
 
-    username = config["username"]
-    api_key = config["api_key"]
+    tracks = _load_cache()
+    if tracks is None:
+        tracks = fetch_loved_tracks(settings.lastfm_username, settings.lastfm_api_key)
 
-    if not username or not api_key:
-        raise RuntimeError("Username and API key must be provided.")
+    original_len = sum(1 for t in tracks if "_album_name" not in t)
+    tracks = enrich_tracks_with_albums(tracks)
+    if original_len > 0:
+        _save_cache(tracks)
 
-    tracks = fetch_loved_tracks(username, api_key)
     albums, unmatched = group_by_album(tracks)
 
     print(f"\nFound {len(albums)} albums, {len(unmatched)} unmatched tracks.")
-    print(f"Starting local server at http://localhost:5000\n")
+    print(f"Starting local server at http://localhost:{settings.port}\n")
 
     _album_data = {
         "albums": albums,
@@ -194,7 +262,7 @@ def get_album_data() -> dict:
 
 @app.route("/")
 def index():
-    return render_template("index.html", username=config["username"])
+    return render_template("index.html", username=settings.lastfm_username)
 
 
 @app.route("/api/albums")
@@ -264,24 +332,10 @@ def _album_key(alb: dict) -> str:
 # ---------------------------------------------------------------------------
 
 def open_browser():
-    webbrowser.open("http://localhost:5000")
+    webbrowser.open(f"http://localhost:{settings.port}")
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Last.fm Loved Tracks → RYM Rating Queue"
-    )
-    parser.add_argument("--user", "-u", required=True, help="Last.fm username")
-    parser.add_argument("--key", "-k", required=True, help="Last.fm API key")
-    parser.add_argument("--port", "-p", type=int, default=5000, help="Port (default 5000)")
-    parser.add_argument(
-        "--no-browser", action="store_true", help="Don't auto-open the browser"
-    )
-    args = parser.parse_args()
-
-    config["username"] = args.user
-    config["api_key"] = args.key
-
     # Pre-fetch data before starting server so errors surface immediately
     try:
         get_album_data()
@@ -289,10 +343,10 @@ def main():
         print(f"\nError: {e}", file=sys.stderr)
         sys.exit(1)
 
-    if not args.no_browser:
+    if not settings.no_browser:
         Timer(0.5, open_browser).start()
 
-    app.run(host="127.0.0.1", port=args.port, debug=False)
+    app.run(host="127.0.0.1", port=settings.port, debug=False)
 
 
 if __name__ == "__main__":
